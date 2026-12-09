@@ -10,18 +10,31 @@ from pydantic import BaseModel
 
 from .config import get_settings
 from .db import get_db_conn, init_db
+from .escrow_fsm import resolve_checkout_state, validate_transition
 from .matcher import match_cohort_listings
+from .mpesa import initiate_stk_push, parse_daraja_callback
 
 settings = get_settings()
+
+BOOKING_COLUMNS_MIGRATION_SQL = """
+ALTER TABLE sublease_bookings
+ADD COLUMN IF NOT EXISTS mpesa_checkout_id VARCHAR(80),
+ADD COLUMN IF NOT EXISTS hamming_distance INT,
+ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+"""
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(BOOKING_COLUMNS_MIGRATION_SQL)
+        conn.commit()
     yield
 
 
-app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.4.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -46,6 +59,13 @@ class BookingRequest(BaseModel):
     start_date: str
     end_date: str
     total_amount_kes: float
+
+
+class EscrowTransitionRequest(BaseModel):
+    target_state: str
+    hamming_distance: int | None = None
+    force_dispute: bool = False
+    mpesa_receipt: str | None = None
 
 
 def verify_envelope_signature(payload: dict[str, Any]) -> bool:
@@ -143,6 +163,176 @@ def create_booking(req: BookingRequest) -> dict[str, Any]:
             status_code=409,
             detail="Booking dates overlap with an existing active or escrowed booking",
         ) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
+
+
+@app.post("/api/v1/bookings/{booking_id}/pay")
+def trigger_booking_payment(booking_id: str) -> dict[str, Any]:
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT tenant_phone, total_amount_kes, escrow_state
+                    FROM sublease_bookings
+                    WHERE booking_id = %s::uuid
+                    """,
+                    (booking_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail="Booking not found")
+
+                phone, amount_kes, state = row[0], float(row[1]), row[2]
+                if state != "INITIATED":
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Cannot initiate payment from state '{state}'",
+                    )
+
+                stk = initiate_stk_push(
+                    phone=phone,
+                    amount_kes=amount_kes,
+                    account_reference=booking_id.replace("-", "")[:12],
+                )
+                checkout_id = stk.get("CheckoutRequestID")
+
+                cur.execute(
+                    """
+                    UPDATE sublease_bookings
+                    SET mpesa_checkout_id = %s, updated_at = NOW()
+                    WHERE booking_id = %s::uuid
+                    """,
+                    (checkout_id, booking_id),
+                )
+            conn.commit()
+        return {"booking_id": booking_id, "stk_push": stk}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
+
+
+@app.post("/api/v1/mpesa/callback")
+def mpesa_callback(body: dict[str, Any]) -> dict[str, Any]:
+    parsed = parse_daraja_callback(body)
+    checkout_id = parsed["checkout_request_id"]
+    if not checkout_id:
+        raise HTTPException(status_code=400, detail="Missing CheckoutRequestID")
+
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT booking_id::text, escrow_state
+                    FROM sublease_bookings
+                    WHERE mpesa_checkout_id = %s
+                    """,
+                    (checkout_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return {"status": "ignored", "reason": "Unknown CheckoutRequestID"}
+
+                booking_id, current_state = row[0], row[1]
+                if parsed["success"]:
+                    next_state = validate_transition(current_state, "ESCROW_LOCKED")
+                    cur.execute(
+                        """
+                        UPDATE sublease_bookings
+                        SET escrow_state = %s,
+                            mpesa_receipt = COALESCE(%s, mpesa_receipt),
+                            updated_at = NOW()
+                        WHERE booking_id = %s::uuid
+                        """,
+                        (next_state.value, parsed["mpesa_receipt"], booking_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE sublease_bookings
+                        SET updated_at = NOW()
+                        WHERE booking_id = %s::uuid
+                        """,
+                        (booking_id,),
+                    )
+            conn.commit()
+
+        return {
+            "status": "processed",
+            "booking_id": booking_id,
+            "payment_succeeded": parsed["success"],
+            "mpesa_receipt": parsed["mpesa_receipt"],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except psycopg.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
+
+
+@app.post("/api/v1/bookings/{booking_id}/transition")
+def transition_escrow(
+    booking_id: str,
+    req: EscrowTransitionRequest,
+) -> dict[str, Any]:
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT escrow_state
+                    FROM sublease_bookings
+                    WHERE booking_id = %s::uuid
+                    """,
+                    (booking_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail="Booking not found")
+
+                current_state = row[0]
+                desired_state = req.target_state
+                if current_state == "CUSTODY_ACTIVE" and desired_state in {
+                    "RELEASED",
+                    "DISPUTED",
+                }:
+                    desired_state = resolve_checkout_state(
+                        hamming_distance=req.hamming_distance,
+                        tamper_threshold=settings.phash_tamper_threshold,
+                        force_dispute=req.force_dispute,
+                    ).value
+
+                next_state = validate_transition(current_state, desired_state)
+
+                cur.execute(
+                    """
+                    UPDATE sublease_bookings
+                    SET escrow_state = %s,
+                        hamming_distance = COALESCE(%s, hamming_distance),
+                        mpesa_receipt = COALESCE(%s, mpesa_receipt),
+                        updated_at = NOW()
+                    WHERE booking_id = %s::uuid
+                    RETURNING booking_id::text, escrow_state, hamming_distance
+                    """,
+                    (
+                        next_state.value,
+                        req.hamming_distance,
+                        req.mpesa_receipt,
+                        booking_id,
+                    ),
+                )
+                updated = cur.fetchone()
+            conn.commit()
+
+        return {
+            "booking_id": updated[0],
+            "escrow_state": updated[1],
+            "hamming_distance": updated[2],
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except psycopg.Error as exc:
         raise HTTPException(status_code=500, detail=f"Database error: {exc}") from exc
 
