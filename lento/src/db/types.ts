@@ -1,36 +1,46 @@
-export type ListingType = 'SUBLEASE_ROOM' | 'POOLED_STORAGE';
-export type ChukaZone = 'NDAGANI' | 'LOWLAND' | 'MJINI' | 'SLAUGHTER';
-export type ManifestStatus = 'PENDING_CHECKOUT' | 'COMPLETED' | 'DISPUTED';
+export type CustodyState =
+    | 'ESCROW_LOCKED'
+    | 'CUSTODY_ACTIVE'
+    | 'RELEASED'
+    | 'DISPUTED';
+
+export type OutboxEventType =
+    | 'CHECKIN_HANDSHAKE'
+    | 'CHECKOUT_HANDSHAKE'
+    | 'MANIFEST_UPDATE';
 
 export interface CachedListing {
-    listing_id: string;
-    owner_name: string;
-    listing_type: ListingType;
-    zone: ChukaZone;
-    daily_rate_kes: number;
-    available_from: string;
-    available_to: string;
+    id: string;
+    title: string;
+    zone: 'Ndagani' | 'Lowland' | 'Mjini' | 'Slaughter' | string;
+    capacity_boxes: number;
+    monthly_rate_kes: number;
+    cohort_window: string;
+    available_from?: string;
+    available_to?: string;
+    host_name?: string;
+    updated_at?: number;
 }
 
-export interface LocalManifest {
-    manifest_id: string;
+export interface LocalManifestRow {
+    id: string;
     booking_id: string;
-    item_description: string;
-    checkin_photo_uri: string;
-    checkout_photo_uri: string | null;
-    checkin_phash: string;
-    checkout_phash: string | null;
-    hamming_distance: number | null;
-    student_sig: string;
-    host_sig: string | null;
-    status: ManifestStatus;
-    updated_at: string;
+    listing_id: string;
+    zone: string;
+    custody_state: CustodyState;
+    item_hashes_json: string;
+    qr_token: string | null;
+    updated_at: number;
 }
 
-export interface OutboxEvent {
-    event_id: string;
-    event_type: 'CHECKIN_HANDSHAKE' | 'CHECKOUT_HANDSHAKE';
+export interface SyncOutboxRow {
+    id: string;
+    idempotency_key: string;
+    event_type: OutboxEventType;
+    endpoint: string;
     payload_json: string;
-    created_at: string;
-    synced: 0 | 1;
+    status: 'PENDING' | 'SYNCED' | 'FAILED';
+    attempts: number;
+    last_error: string | null;
+    created_at: number;
 }

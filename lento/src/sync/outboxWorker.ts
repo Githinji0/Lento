@@ -1,82 +1,100 @@
-import NetInfo from '@react-native-community/netinfo';
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { getUnsyncedOutboxEvents, markEventsSynced } from '../db/database';
+import NetInfo from '@react-native-community/netinfo';
+import type { SyncOutboxRow } from '../db/database';
 
-export interface SyncBatchResult {
-    syncedIds: string[];
-    rejectedIds: string[];
-    offline: boolean;
-}
+const API_BASE_URL = (
+    process.env.EXPO_PUBLIC_LENTO_API_URL || 'http://192.168.137.1:8000'
+).replace(/\/$/, '');
 
-const DEFAULT_API_BASE_URL =
-    process.env.EXPO_PUBLIC_LENTO_API_URL ?? 'http://10.0.2.2:8000';
+let isFlushing = false;
 
-export async function flushOutboxQueue(
-    db: SQLiteDatabase,
-    apiBaseUrl: string = DEFAULT_API_BASE_URL
-): Promise<SyncBatchResult> {
-    const net = await NetInfo.fetch();
-    if (!net.isConnected || net.isInternetReachable === false) {
-        return { syncedIds: [], rejectedIds: [], offline: true };
-    }
+export async function flushOutboxBatch(db: SQLiteDatabase): Promise<number> {
+    if (!db || isFlushing) return 0;
+    isFlushing = true;
 
-    const pending = await getUnsyncedOutboxEvents(db);
-    if (pending.length === 0) {
-        return { syncedIds: [], rejectedIds: [], offline: false };
-    }
+    try {
+        const pendingRows = await db.getAllAsync<SyncOutboxRow>(
+            `SELECT * FROM sync_outbox
+       WHERE status = 'PENDING' AND attempts < 10
+       ORDER BY created_at ASC
+       LIMIT 25`
+        );
 
-    const eventsPayload = pending.map((row) => ({
-        event_id: row.event_id,
-        event_type: row.event_type,
-        created_at: row.created_at,
-        payload: JSON.parse(row.payload_json),
-    }));
-
-    const response = await fetch(`${apiBaseUrl}/api/v1/sync/outbox`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ events: eventsPayload }),
-    });
-
-    if (!response.ok) {
-        throw new Error(`Outbox sync failed with HTTP ${response.status}`);
-    }
-
-    const data = (await response.json()) as {
-        accepted_event_ids: string[];
-        rejected_event_ids?: string[];
-    };
-
-    const accepted = data.accepted_event_ids ?? [];
-    await markEventsSynced(db, accepted);
-
-    return {
-        syncedIds: accepted,
-        rejectedIds: data.rejected_event_ids ?? [],
-        offline: false,
-    };
-}
-
-export function subscribeToConnectivitySync(
-    db: SQLiteDatabase,
-    onSynced?: (result: SyncBatchResult) => void
-): () => void {
-    let inFlight = false;
-
-    const unsubscribe = NetInfo.addEventListener(async (state) => {
-        if (!state.isConnected || state.isInternetReachable === false || inFlight) {
-            return;
+        if (!pendingRows || pendingRows.length === 0) {
+            return 0;
         }
-        inFlight = true;
+
+        const batchPayload = pendingRows.map((row) => ({
+            id: row.id,
+            idempotency_key: row.idempotency_key,
+            event_type: row.event_type,
+            payload: JSON.parse(row.payload_json),
+            created_at: row.created_at,
+        }));
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+
         try {
-            const result = await flushOutboxQueue(db);
-            if (result.syncedIds.length > 0 && onSynced) {
-                onSynced(result);
+            const response = await fetch(`${API_BASE_URL}/api/v1/sync/outbox`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ events: batchPayload }),
+                signal: controller.signal,
+            });
+
+            if (!response.ok) {
+                const errText = await response.text().catch(() => `HTTP ${response.status}`);
+                for (const row of pendingRows) {
+                    await db.runAsync(
+                        `UPDATE sync_outbox
+             SET attempts = attempts + 1, last_error = ?
+             WHERE id = ?`,
+                        [errText.slice(0, 240), row.id]
+                    );
+                }
+                return 0;
             }
-        } catch {
-            // Leave rows synced = 0 for retry on next connectivity change or manual flush
+
+            for (const row of pendingRows) {
+                await db.runAsync(
+                    `UPDATE sync_outbox
+           SET status = 'SYNCED', attempts = attempts + 1, last_error = NULL
+           WHERE id = ?`,
+                    [row.id]
+                );
+            }
+
+            return pendingRows.length;
         } finally {
-            inFlight = false;
+            clearTimeout(timeoutId);
+        }
+    } catch (err) {
+        const message = err instanceof Error ? err.message : 'Network flush failed';
+        await db
+            .runAsync(
+                `UPDATE sync_outbox
+         SET attempts = attempts + 1, last_error = ?
+         WHERE status = 'PENDING'`,
+                [message.slice(0, 240)]
+            )
+            .catch(() => { });
+        return 0;
+    } finally {
+        isFlushing = false;
+    }
+}
+
+export function subscribeToConnectivitySync(db: SQLiteDatabase): () => void {
+    if (!db) {
+        return () => { };
+    }
+
+    const unsubscribe = NetInfo.addEventListener((state) => {
+        if (state.isConnected) {
+            flushOutboxBatch(db).catch(() => { });
         }
     });
 

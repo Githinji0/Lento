@@ -13,7 +13,8 @@ from .db import get_db_conn, init_db
 from .escrow_fsm import resolve_checkout_state, validate_transition
 from .matcher import match_cohort_listings
 from .mpesa import initiate_stk_push, parse_daraja_callback
-
+from app.utils.uuid_guard import log_booking_debug_middleware
+app.middleware("http")(log_booking_debug_middleware)
 settings = get_settings()
 
 BOOKING_COLUMNS_MIGRATION_SQL = """
